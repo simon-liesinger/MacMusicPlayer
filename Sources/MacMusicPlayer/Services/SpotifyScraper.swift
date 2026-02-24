@@ -83,7 +83,7 @@ class SpotifyScraper {
         }
 
         // Try initialState base64 JSON
-        if let result = try? parseInitialState(from: html) {
+        if let result = try? parseInitialState(from: html, playlistId: playlistId) {
             return result
         }
 
@@ -91,7 +91,7 @@ class SpotifyScraper {
         return try parseMetaTags(from: html)
     }
 
-    private func parseInitialState(from html: String) throws -> (name: String, tracks: [TrackInfo]) {
+    private func parseInitialState(from html: String, playlistId: String) throws -> (name: String, tracks: [TrackInfo]) {
         let pattern = #"<script\s+id="initialState"\s+type="text/plain">\s*([A-Za-z0-9+/=\s]+?)\s*</script>"#
         guard let regex = try? NSRegularExpression(pattern: pattern, options: .dotMatchesLineSeparators),
               let match = regex.firstMatch(in: html, range: NSRange(html.startIndex..., in: html)),
@@ -105,40 +105,52 @@ class SpotifyScraper {
             throw SpotifyError.parseError
         }
 
-        return try extractTracksFromState(json)
+        return try extractTracksFromState(json, playlistId: playlistId)
     }
 
-    private func extractTracksFromState(_ json: [String: Any]) throws -> (name: String, tracks: [TrackInfo]) {
-        // Navigate: entities -> items -> iterate to find playlist and tracks
+    private func extractTracksFromState(_ json: [String: Any], playlistId: String? = nil) throws -> (name: String, tracks: [TrackInfo]) {
         guard let entities = json["entities"] as? [String: Any],
               let items = entities["items"] as? [String: Any] else {
             throw SpotifyError.parseError
         }
 
-        var playlistName = "Spotify Playlist"
-        var tracks: [TrackInfo] = []
+        // Find the playlist entity by key pattern (matching Android's approach)
+        var playlistEntity: [String: Any]?
 
-        for (_, value) in items {
-            guard let item = value as? [String: Any] else { continue }
+        // Try exact key first
+        if let pid = playlistId {
+            playlistEntity = items["spotify:playlist:\(pid)"] as? [String: Any]
+        }
 
-            // Find playlist name
-            if let name = item["name"] as? String,
-               let type = item["type"] as? String,
-               type == "playlist" {
-                playlistName = name
-            }
-
-            // Find tracks in playlist content
-            if let content = item["content"] as? [String: Any],
-               let itemsList = content["items"] as? [[String: Any]] {
-                for trackItem in itemsList {
-                    if let trackData = trackItem["itemV2"] as? [String: Any],
-                       let data = trackData["data"] as? [String: Any] {
-                        if let track = parseTrackData(data) {
-                            tracks.append(track)
-                        }
-                    }
+        // Fallback: search for any playlist key
+        if playlistEntity == nil {
+            for (key, value) in items {
+                if key.hasPrefix("spotify:playlist:"), let obj = value as? [String: Any] {
+                    playlistEntity = obj
+                    break
                 }
+            }
+        }
+
+        guard let entity = playlistEntity else {
+            throw SpotifyError.parseError
+        }
+
+        // Get playlist name
+        let playlistName = entity["name"] as? String
+            ?? (entity["content"] as? [String: Any])?["name"] as? String
+            ?? "Playlist"
+
+        // Get track items - try different paths
+        let trackItems = findTrackItems(entity)
+        if trackItems.isEmpty {
+            throw SpotifyError.noTracks
+        }
+
+        var tracks: [TrackInfo] = []
+        for item in trackItems {
+            if let track = extractTrackInfo(item) {
+                tracks.append(track)
             }
         }
 
@@ -149,34 +161,87 @@ class SpotifyScraper {
         return (playlistName, tracks)
     }
 
-    private func parseTrackData(_ data: [String: Any]) -> TrackInfo? {
-        guard let name = data["name"] as? String else { return nil }
-
-        var artist = "Unknown"
-        if let artists = data["artists"] as? [String: Any],
-           let items = artists["items"] as? [[String: Any]],
-           let first = items.first,
-           let profile = first["profile"] as? [String: Any],
-           let artistName = profile["name"] as? String {
-            artist = artistName
+    private func findTrackItems(_ playlistEntity: [String: Any]) -> [[String: Any]] {
+        // Path: content.items[]
+        if let content = playlistEntity["content"] as? [String: Any],
+           let items = content["items"] as? [[String: Any]], !items.isEmpty {
+            return items
         }
 
-        var durationMs = 0
-        if let duration = data["duration"] as? [String: Any],
-           let totalMs = duration["totalMilliseconds"] as? Int {
-            durationMs = totalMs
+        // Path: tracks.items[]
+        if let tracks = playlistEntity["tracks"] as? [String: Any],
+           let items = tracks["items"] as? [[String: Any]], !items.isEmpty {
+            return items
         }
 
-        var artworkUrl: String?
-        if let albumOfTrack = data["albumOfTrack"] as? [String: Any],
-           let coverArt = albumOfTrack["coverArt"] as? [String: Any],
-           let sources = coverArt["sources"] as? [[String: Any]],
-           let first = sources.first,
-           let url = first["url"] as? String {
-            artworkUrl = url
-        }
+        return []
+    }
+
+    private func extractTrackInfo(_ item: [String: Any]) -> TrackInfo? {
+        // Try multiple paths: itemV2.data, item.data, track, data
+        let trackData: [String: Any]? =
+            (item["itemV2"] as? [String: Any])?["data"] as? [String: Any]
+            ?? (item["item"] as? [String: Any])?["data"] as? [String: Any]
+            ?? item["track"] as? [String: Any]
+            ?? item["data"] as? [String: Any]
+
+        guard let data = trackData, let name = data["name"] as? String else { return nil }
+
+        let artist = extractArtists(data)
+        if artist.isEmpty { return nil }
+
+        // Duration: try multiple paths
+        let durationMs: Int =
+            (data["duration"] as? [String: Any])?["totalMilliseconds"] as? Int
+            ?? data["duration_ms"] as? Int
+            ?? data["durationMs"] as? Int
+            ?? 0
+
+        let artworkUrl = extractArtworkUrl(data)
 
         return TrackInfo(name: name, artist: artist, durationMs: durationMs, artworkUrl: artworkUrl)
+    }
+
+    private func extractArtists(_ trackData: [String: Any]) -> String {
+        // Path: artists.items[].profile.name
+        if let artistsObj = trackData["artists"] as? [String: Any],
+           let items = artistsObj["items"] as? [[String: Any]], !items.isEmpty {
+            let names = items.compactMap { ($0["profile"] as? [String: Any])?["name"] as? String }
+            if !names.isEmpty { return names.joined(separator: ", ") }
+        }
+
+        // Path: artists[] (direct array with name field)
+        if let artistsArray = trackData["artists"] as? [[String: Any]], !artistsArray.isEmpty {
+            let names = artistsArray.compactMap { $0["name"] as? String }
+            if !names.isEmpty { return names.joined(separator: ", ") }
+        }
+
+        return ""
+    }
+
+    private func extractArtworkUrl(_ trackData: [String: Any]) -> String? {
+        let album = trackData["albumOfTrack"] as? [String: Any]
+            ?? trackData["album"] as? [String: Any]
+
+        if let album = album {
+            // Path: coverArt.sources[].url
+            if let coverArt = album["coverArt"] as? [String: Any],
+               let sources = coverArt["sources"] as? [[String: Any]], !sources.isEmpty {
+                // Prefer medium resolution (~300px)
+                let medium = sources.first { src in
+                    guard let w = src["width"] as? Int else { return false }
+                    return w >= 200 && w <= 400
+                }
+                return (medium ?? sources.first)?["url"] as? String
+            }
+
+            // Path: images[].url
+            if let images = album["images"] as? [[String: Any]], !images.isEmpty {
+                return images.first?["url"] as? String
+            }
+        }
+
+        return nil
     }
 
     private func parseMetaTags(from html: String) throws -> (name: String, tracks: [TrackInfo]) {
